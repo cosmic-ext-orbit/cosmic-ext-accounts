@@ -88,6 +88,10 @@ Exchange Online IMAP/SMTP registration. Each prefix supports optional
 port for every sign-in. Registrations can also be injected directly with
 `Config::with_client` and `Config::with_resource_client`.
 
+See [docs/oauth-setup.md](docs/oauth-setup.md) for step-by-step Google Cloud
+and Microsoft Entra ID setup instructions, and [examples/quickstart.rs](examples/quickstart.rs)
+for a runnable headless integration example.
+
 ## Reusable UI
 
 With `libcosmic`, `accounts::ui::view` renders the shared Accounts page. Hosts
