@@ -64,6 +64,10 @@ impl Accounts {
     /// unavailable or the existing store cannot be decrypted.
     pub async fn new(config: Config) -> Result<Self> {
         let store = SecretStore::open(&config).await?;
+        Self::with_store(config, store)
+    }
+
+    fn with_store(config: Config, store: SecretStore) -> Result<Self> {
         let data = store.load()?;
         let auth = AuthManager::new(config.clone());
         let (events, _) = broadcast::channel(16);
@@ -617,4 +621,49 @@ fn validate_secure_url(value: &str, schemes: &[&str]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "mail"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn custom_imap_accounts_return_their_password() {
+        let dir = std::env::temp_dir().join(format!("accounts-test-{}", Uuid::new_v4()));
+        let mut config = Config::new("org.example.AccountsTest");
+        config.data_dir = Some(dir.clone());
+        let store = SecretStore::open_with_key(&config, b"test master secret").unwrap();
+        let accounts = Accounts::with_store(config, store).unwrap();
+
+        let account = accounts
+            .add_imap_smtp_account(
+                ImapSmtpSettings {
+                    imap_host: "imap.example.org".into(),
+                    imap_port: 993,
+                    imap_tls: true,
+                    smtp_host: "smtp.example.org".into(),
+                    smtp_port: 587,
+                    smtp_starttls: true,
+                },
+                "me@example.org".into(),
+                SecretString::new("app password"),
+            )
+            .await
+            .unwrap();
+
+        let credentials = accounts.mail_access(account.id).await;
+        let _ = std::fs::remove_dir_all(dir);
+        match credentials.unwrap() {
+            crate::MailCredentials::Password {
+                settings,
+                username,
+                password,
+            } => {
+                assert_eq!(username, "me@example.org");
+                assert_eq!(settings.imap_host, "imap.example.org");
+                assert_eq!(password.expose(), "app password");
+            }
+            crate::MailCredentials::OAuth { .. } => panic!("expected a password"),
+        }
+    }
 }
