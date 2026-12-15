@@ -184,10 +184,13 @@ impl Accounts {
                 .ok_or(Error::UnsupportedProvider(account.provider, Service::Mail))?,
         };
 
+        // Read the credential from where it was stored: a custom IMAP/SMTP
+        // account's password lives under `Resource::ImapSmtp`, not
+        // `Resource::Primary`.
         let resource = if account.provider == Provider::Microsoft {
             Resource::Exchange
         } else {
-            Resource::Primary
+            crate::provider::primary_resource(account.provider, Service::Mail)
         };
         let credential = self.credential(id, resource).await?;
         if credential.token_type == "password" {
