@@ -64,6 +64,10 @@ impl Accounts {
     /// unavailable or the existing store cannot be decrypted.
     pub async fn new(config: Config) -> Result<Self> {
         let store = SecretStore::open(&config).await?;
+        Self::with_store(config, store)
+    }
+
+    fn with_store(config: Config, store: SecretStore) -> Result<Self> {
         let data = store.load()?;
         let auth = AuthManager::new(config.clone());
         let (events, _) = broadcast::channel(16);
@@ -539,15 +543,7 @@ impl Accounts {
         username: String,
         password: SecretString,
     ) -> Result<Account> {
-        if settings.imap_host.trim().is_empty()
-            || settings.smtp_host.trim().is_empty()
-            || settings.imap_port == 0
-            || settings.smtp_port == 0
-        {
-            return Err(Error::InvalidEndpoint(
-                "IMAP and SMTP hosts and ports are required".into(),
-            ));
-        }
+        validate_imap_smtp(&settings)?;
         self.insert_password_account(
             Provider::CustomImapSmtp,
             Service::Mail,
@@ -558,6 +554,88 @@ impl Accounts {
         )
         .await
     }
+
+    /// Changes a custom IMAP/SMTP account's servers and username, and its
+    /// password when one is given. The account keeps its ID; cached
+    /// credentials are dropped so the next connection uses the new details.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a host, port or the username is missing, if no account has
+    /// `id`, if the account is not a custom IMAP/SMTP mail account, or if the
+    /// store cannot be saved.
+    pub async fn update_imap_smtp_account(
+        &self,
+        id: AccountId,
+        settings: ImapSmtpSettings,
+        username: String,
+        password: Option<SecretString>,
+    ) -> Result<Account> {
+        validate_imap_smtp(&settings)?;
+        if username.trim().is_empty() {
+            return Err(Error::InvalidEndpoint("a username is required".into()));
+        }
+        let account_guard = self.lock_for(id).await;
+        let guard = account_guard.lock().await;
+        let mut data = self.data.lock().await;
+        let mut next = data.clone();
+
+        let account = next
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == id)
+            .ok_or_else(|| Error::AccountNotFound(id.to_string()))?;
+        if account.provider != Provider::CustomImapSmtp || account.service != Service::Mail {
+            return Err(Error::UnsupportedProvider(account.provider, account.service));
+        }
+        if account.display_name == account.username {
+            account.display_name.clone_from(&username);
+        }
+        account.username = username;
+        account.endpoint = Endpoint::ImapSmtp(settings);
+        account.generation += 1;
+        let account = account.clone();
+
+        let resource = provider::primary_resource(account.provider, account.service);
+        for credential in next
+            .credentials
+            .iter_mut()
+            .filter(|credential| credential.account_id == id)
+        {
+            credential.generation = account.generation;
+            if let Some(password) = &password
+                && credential.resource == resource
+            {
+                credential.secret = Some(password.expose().as_bytes().to_vec());
+            }
+        }
+
+        self.store.save(&next)?;
+        *data = next;
+        drop(data);
+        drop(guard);
+
+        self.cache
+            .lock()
+            .await
+            .retain(|key, _| key.account_id != id);
+        self.emit(account.service);
+        Ok(account)
+    }
+}
+
+#[cfg(feature = "mail")]
+fn validate_imap_smtp(settings: &ImapSmtpSettings) -> Result<()> {
+    if settings.imap_host.trim().is_empty()
+        || settings.smtp_host.trim().is_empty()
+        || settings.imap_port == 0
+        || settings.smtp_port == 0
+    {
+        return Err(Error::InvalidEndpoint(
+            "IMAP and SMTP hosts and ports are required".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "contacts")]
@@ -617,4 +695,124 @@ fn validate_secure_url(value: &str, schemes: &[&str]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "mail"))]
+mod tests {
+    use super::*;
+
+    fn settings(host: &str) -> ImapSmtpSettings {
+        ImapSmtpSettings {
+            imap_host: format!("imap.{host}"),
+            imap_port: 993,
+            imap_tls: true,
+            smtp_host: format!("smtp.{host}"),
+            smtp_port: 587,
+            smtp_starttls: true,
+        }
+    }
+
+    fn accounts() -> (Accounts, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("accounts-test-{}", Uuid::new_v4()));
+        let mut config = Config::new("org.example.AccountsTest");
+        config.data_dir = Some(dir.clone());
+        let store = SecretStore::open_with_key(&config, b"test master secret").unwrap();
+        (Accounts::with_store(config, store).unwrap(), dir)
+    }
+
+    async fn password(accounts: &Accounts, id: AccountId) -> (String, String) {
+        match accounts.mail_access(id).await.unwrap() {
+            crate::MailCredentials::Password {
+                settings,
+                username,
+                password,
+            } => (
+                format!("{username} {} {}", settings.imap_host, settings.smtp_host),
+                password.expose().to_owned(),
+            ),
+            crate::MailCredentials::OAuth { .. } => panic!("expected a password"),
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_imap_accounts_can_be_read_back_and_updated() {
+        let (accounts, dir) = accounts();
+        let account = accounts
+            .add_imap_smtp_account(
+                settings("old.example"),
+                "me@old.example".into(),
+                SecretString::new("old password"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            password(&accounts, account.id).await,
+            (
+                "me@old.example imap.old.example smtp.old.example".into(),
+                "old password".into()
+            )
+        );
+
+        // Change the servers and username, keeping the password.
+        let updated = accounts
+            .update_imap_smtp_account(
+                account.id,
+                settings("new.example"),
+                "me@new.example".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.id, account.id);
+        assert_eq!(updated.display_name, "me@new.example");
+        assert_eq!(
+            password(&accounts, account.id).await,
+            (
+                "me@new.example imap.new.example smtp.new.example".into(),
+                "old password".into()
+            )
+        );
+
+        // Change only the password.
+        accounts
+            .update_imap_smtp_account(
+                account.id,
+                settings("new.example"),
+                "me@new.example".into(),
+                Some(SecretString::new("new password")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(password(&accounts, account.id).await.1, "new password");
+
+        // The change was saved: a fresh manager on the same store reads it.
+        let mut config = Config::new("org.example.AccountsTest");
+        config.data_dir = Some(dir.clone());
+        let store = SecretStore::open_with_key(&config, b"test master secret").unwrap();
+        let reopened = Accounts::with_store(config, store).unwrap();
+        assert_eq!(password(&reopened, account.id).await.1, "new password");
+        assert_eq!(reopened.list(Service::Mail).await.len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn updating_rejects_missing_servers_and_unknown_accounts() {
+        let (accounts, dir) = accounts();
+        let mut empty = settings("example.org");
+        empty.imap_host.clear();
+        assert!(matches!(
+            accounts
+                .update_imap_smtp_account(Uuid::new_v4(), empty, "me".into(), None)
+                .await,
+            Err(Error::InvalidEndpoint(_))
+        ));
+        assert!(matches!(
+            accounts
+                .update_imap_smtp_account(Uuid::new_v4(), settings("example.org"), "me".into(), None)
+                .await,
+            Err(Error::AccountNotFound(_))
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
