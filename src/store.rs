@@ -224,6 +224,17 @@ fn native_master(config: &Config) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
+/// Moves an unreadable store aside so the app can start a new one. The old
+/// file is kept as `accounts.enc.old`, replacing any earlier backup.
+pub fn reset(config: &Config) -> Result<()> {
+    let path = config.data_dir()?.join(STORE_FILE);
+    match fs::rename(&path, path.with_extension("enc.old")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::StorageUnavailable(error.to_string())),
+    }
+}
+
 fn cipher_for(config: &Config, master: &[u8]) -> Result<XChaCha20Poly1305> {
     let hkdf = Hkdf::<Sha256>::new(Some(config.app_id.as_bytes()), master);
     let mut key = Zeroizing::new([0u8; 32]);

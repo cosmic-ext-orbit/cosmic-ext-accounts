@@ -37,6 +37,31 @@ pub fn provider_label(provider: Provider) -> &'static str {
     }
 }
 
+/// Localized text for [`store_reset_notice`].
+pub struct StoreResetLabels<'a> {
+    pub message: Cow<'a, str>,
+    pub action: Cow<'a, str>,
+}
+
+/// A notice shown when the saved accounts can no longer be decrypted, with a
+/// button that clears the old store so the host can start a new one.
+pub fn store_reset_notice<'a, M>(labels: StoreResetLabels<'a>, on_reset: M) -> Element<'a, M>
+where
+    M: Clone + 'static,
+{
+    let spacing = theme::spacing();
+    widget::container(
+        widget::column::with_capacity(2)
+            .spacing(spacing.space_s)
+            .push(text::body(labels.message).width(Length::Fill))
+            .push(widget::button::destructive(labels.action).on_press(on_reset)),
+    )
+    .class(theme::Container::Card)
+    .padding(spacing.space_s)
+    .width(Length::Fill)
+    .into()
+}
+
 /// Starts a browser sign-in and returns the request to complete later.
 pub async fn begin_sign_in(
     accounts: &Accounts,
