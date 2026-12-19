@@ -39,8 +39,28 @@ pub fn provider_label(provider: Provider) -> &'static str {
 
 /// Localized text for [`store_reset_notice`].
 pub struct StoreResetLabels<'a> {
+    pub title: Cow<'a, str>,
     pub message: Cow<'a, str>,
     pub action: Cow<'a, str>,
+    pub dismiss: Cow<'a, str>,
+}
+
+/// A dialog offering to clear an unreadable store, for hosts that return it
+/// from `Application::dialog`.
+pub fn store_reset_dialog<'a, M>(
+    labels: StoreResetLabels<'a>,
+    on_reset: M,
+    on_dismiss: M,
+) -> Element<'a, M>
+where
+    M: Clone + 'static,
+{
+    widget::dialog()
+        .title(labels.title)
+        .body(labels.message)
+        .primary_action(widget::button::destructive(labels.action).on_press(on_reset))
+        .secondary_action(widget::button::standard(labels.dismiss).on_press(on_dismiss))
+        .into()
 }
 
 /// A notice shown when the saved accounts can no longer be decrypted, with a
