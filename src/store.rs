@@ -2,6 +2,13 @@
 //!
 //! The encryption key is derived from a master secret held by the operating
 //! system. Opening the store requires secure storage and an authentic payload.
+//!
+//! Inside a sandbox the master secret comes from the Secret portal, which ties
+//! it to a verified app id. Outside a sandbox the portal can only guess the app
+//! id from how the process was launched, so the secret would change with the
+//! launch context. There the master secret is a random key kept in the Secret
+//! Service under a fixed attribute. Stores written with the portal secret
+//! outside a sandbox are migrated on first read.
 
 use std::{fs, io::Write, path::PathBuf};
 
@@ -28,6 +35,7 @@ const V1_KEY_CONTEXT: &str = "cosmic-utils/accounts/store/v1";
 pub struct SecretStore {
     path: PathBuf,
     cipher: XChaCha20Poly1305,
+    legacy: Option<XChaCha20Poly1305>,
 }
 
 impl SecretStore {
@@ -35,21 +43,33 @@ impl SecretStore {
     #[cfg(any(unix, windows))]
     pub async fn open(config: &Config) -> Result<Self> {
         #[cfg(all(unix, not(target_os = "macos")))]
-        let master = Zeroizing::new(
-            ashpd::desktop::secret::retrieve()
-                .await
-                .map_err(|error| Error::StorageUnavailable(error.to_string()))?,
-        );
+        {
+            let portal = || async {
+                ashpd::desktop::secret::retrieve()
+                    .await
+                    .map(Zeroizing::new)
+                    .map_err(|error| Error::StorageUnavailable(error.to_string()))
+            };
+            if ashpd::is_sandboxed().await {
+                return Self::open_with_key(config, &portal().await?);
+            }
+            let mut store = Self::open_with_key(config, &host_master(config).await?)?;
+            if let Ok(master) = portal().await {
+                store.legacy = Some(cipher_for(config, &master)?);
+            }
+            Ok(store)
+        }
 
         #[cfg(any(target_os = "macos", windows))]
-        let master = {
-            let config = config.clone();
-            tokio::task::spawn_blocking(move || native_master(&config))
-                .await
-                .map_err(|error| Error::StorageUnavailable(error.to_string()))??
-        };
-
-        Self::open_with_key(config, &master)
+        {
+            let master = {
+                let config = config.clone();
+                tokio::task::spawn_blocking(move || native_master(&config))
+                    .await
+                    .map_err(|error| Error::StorageUnavailable(error.to_string()))??
+            };
+            Self::open_with_key(config, &master)
+        }
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -67,10 +87,7 @@ impl SecretStore {
             ));
         }
 
-        let hkdf = Hkdf::<Sha256>::new(Some(config.app_id.as_bytes()), master);
-        let mut key = Zeroizing::new([0u8; 32]);
-        hkdf.expand(V1_KEY_CONTEXT.as_bytes(), &mut *key)
-            .map_err(|error| Error::StorageUnavailable(error.to_string()))?;
+        let cipher = cipher_for(config, master)?;
 
         let dir = config.data_dir()?;
         fs::create_dir_all(&dir).map_err(|error| Error::StorageUnavailable(error.to_string()))?;
@@ -82,8 +99,8 @@ impl SecretStore {
 
         Ok(Self {
             path: dir.join(STORE_FILE),
-            cipher: XChaCha20Poly1305::new_from_slice(&key[..])
-                .map_err(|error| Error::StorageUnavailable(error.to_string()))?,
+            cipher,
+            legacy: None,
         })
     }
 
@@ -100,25 +117,14 @@ impl SecretStore {
                 return Err(Error::StorageUnavailable(error.to_string()));
             }
         };
-        if bytes.len() < NONCE_LEN {
-            return Err(Error::StorageCorrupt("stored payload is truncated".into()));
+        match decode(&self.cipher, &bytes) {
+            Err(Error::StorageCorrupt(_)) if self.legacy.is_some() => {
+                let data = decode(self.legacy.as_ref().expect("checked above"), &bytes)?;
+                self.save(&data)?;
+                Ok(data)
+            }
+            result => result,
         }
-        let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
-        let plaintext = self.cipher.decrypt(nonce.into(), ciphertext).map_err(|_| {
-            Error::StorageCorrupt(
-                "the credential store could not be decrypted; the master secret may have changed"
-                    .into(),
-            )
-        })?;
-        let data: StoredData = serde_json::from_slice(&plaintext)
-            .map_err(|error| Error::StorageCorrupt(error.to_string()))?;
-        if data.version != STORE_VERSION {
-            return Err(Error::StorageCorrupt(format!(
-                "unsupported store version {}",
-                data.version
-            )));
-        }
-        Ok(data)
     }
 
     pub fn save(&self, data: &StoredData) -> Result<()> {
@@ -216,4 +222,77 @@ fn native_master(config: &Config) -> Result<Zeroizing<Vec<u8>>> {
         }
         Err(error) => Err(Error::StorageUnavailable(error.to_string())),
     }
+}
+
+fn cipher_for(config: &Config, master: &[u8]) -> Result<XChaCha20Poly1305> {
+    let hkdf = Hkdf::<Sha256>::new(Some(config.app_id.as_bytes()), master);
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf.expand(V1_KEY_CONTEXT.as_bytes(), &mut *key)
+        .map_err(|error| Error::StorageUnavailable(error.to_string()))?;
+    XChaCha20Poly1305::new_from_slice(&key[..])
+        .map_err(|error| Error::StorageUnavailable(error.to_string()))
+}
+
+fn decode(cipher: &XChaCha20Poly1305, bytes: &[u8]) -> Result<StoredData> {
+    if bytes.len() < NONCE_LEN {
+        return Err(Error::StorageCorrupt("stored payload is truncated".into()));
+    }
+    let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
+    let plaintext = cipher.decrypt(nonce.into(), ciphertext).map_err(|_| {
+        Error::StorageCorrupt(
+            "the credential store could not be decrypted; the master secret may have changed"
+                .into(),
+        )
+    })?;
+    let data: StoredData = serde_json::from_slice(&plaintext)
+        .map_err(|error| Error::StorageCorrupt(error.to_string()))?;
+    if data.version != STORE_VERSION {
+        return Err(Error::StorageCorrupt(format!(
+            "unsupported store version {}",
+            data.version
+        )));
+    }
+    Ok(data)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn host_master(config: &Config) -> Result<Zeroizing<Vec<u8>>> {
+    use secret_service::{EncryptionType, SecretService};
+    use std::collections::HashMap;
+
+    let unavailable = |error: secret_service::Error| Error::StorageUnavailable(error.to_string());
+    let service = SecretService::connect(EncryptionType::Dh)
+        .await
+        .map_err(unavailable)?;
+    let collection = service.get_default_collection().await.map_err(unavailable)?;
+    collection.unlock().await.map_err(unavailable)?;
+    let attributes = HashMap::from([
+        ("xdg:schema", "org.cosmic.ext.accounts.MasterKey"),
+        ("application", config.app_id.as_str()),
+    ]);
+    if let Some(item) = collection
+        .search_items(attributes.clone())
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .next()
+    {
+        item.unlock().await.map_err(unavailable)?;
+        return Ok(Zeroizing::new(
+            item.get_secret().await.map_err(unavailable)?,
+        ));
+    }
+    let mut key = Zeroizing::new(vec![0u8; 32]);
+    chacha20poly1305::aead::rand_core::RngCore::fill_bytes(&mut OsRng, &mut key);
+    collection
+        .create_item(
+            "COSMIC account storage key",
+            attributes,
+            &key,
+            false,
+            "application/octet-stream",
+        )
+        .await
+        .map_err(unavailable)?;
+    Ok(key)
 }

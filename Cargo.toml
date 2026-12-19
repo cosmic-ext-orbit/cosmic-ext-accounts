@@ -39,6 +39,7 @@ open = { version = "5", optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 ashpd = { version = "0.12", default-features = false, features = ["tokio"] }
+secret-service = { version = "5", features = ["rt-tokio-crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
