@@ -39,6 +39,7 @@ impl fmt::Display for Service {
 pub enum Provider {
     Google,
     Microsoft,
+    Nextcloud,
     #[serde(alias = "custom-caldav")]
     CustomCalDav,
     #[serde(alias = "custom-mail")]
@@ -54,6 +55,7 @@ impl Provider {
         match self {
             Self::Google => "google",
             Self::Microsoft => "microsoft",
+            Self::Nextcloud => "nextcloud",
             Self::CustomCalDav => "custom-caldav",
             Self::CustomImapSmtp => "custom-mail",
             Self::CustomCardDav => "custom-carddav",
@@ -62,7 +64,7 @@ impl Provider {
     }
 
     pub fn is_oauth(self) -> bool {
-        matches!(self, Self::Google | Self::Microsoft)
+        matches!(self, Self::Google | Self::Microsoft | Self::Nextcloud)
     }
 }
 
@@ -97,6 +99,15 @@ pub struct CalDavSettings {
     pub url: String,
 }
 
+/// A Nextcloud instance and the OpenID Connect endpoints discovered for it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NextcloudSettings {
+    pub server_url: String,
+    pub authorization_url: String,
+    pub token_url: String,
+    pub userinfo_url: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ImapSmtpSettings {
     pub imap_host: String,
@@ -127,6 +138,7 @@ pub enum Endpoint {
     ImapSmtp(ImapSmtpSettings),
     CardDav(CalDavSettings),
     Ldap(LdapSettings),
+    Nextcloud(NextcloudSettings),
 }
 
 /// An account belongs to one app, one service and one identity.

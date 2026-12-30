@@ -21,9 +21,9 @@ pub use error::{Error, Result};
 pub use manager::{Accounts, Event};
 pub use model::{
     Account, AccountId, CalDavSettings, ContactsConnectionSettings, Credential, Endpoint,
-    ImapSmtpSettings, LdapSettings, Provider, Resource, SecretString, Service,
+    ImapSmtpSettings, LdapSettings, NextcloudSettings, Provider, Resource, SecretString, Service,
 };
-pub use oauth::{AuthRequest, CompletedAuth};
+pub use oauth::{AuthOptions, AuthRequest, CompletedAuth};
 
 #[cfg(feature = "calendar")]
 pub use service::CalendarCredentials;

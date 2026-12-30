@@ -139,14 +139,7 @@ impl Config {
 }
 
 fn env_prefix(provider: Provider, service: Service, resource: Option<Resource>) -> String {
-    let provider = match provider {
-        Provider::Google => "GOOGLE",
-        Provider::Microsoft => "MICROSOFT",
-        Provider::CustomCalDav => "CUSTOM_CALDAV",
-        Provider::CustomImapSmtp => "CUSTOM_MAIL",
-        Provider::CustomCardDav => "CUSTOM_CARDDAV",
-        Provider::CustomLdap => "CUSTOM_LDAP",
-    };
+    let provider = spec(provider).map_or("", |spec| spec.env);
     let service = service.as_str().to_uppercase();
     match resource {
         Some(resource) => format!(

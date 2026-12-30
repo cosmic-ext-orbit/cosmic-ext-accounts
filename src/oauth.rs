@@ -22,11 +22,26 @@ use uuid::Uuid;
 use crate::{
     config::Config,
     error::{Error, Result},
-    model::{Account, CalDavSettings, Credential, Endpoint, Provider, SecretString, Service},
-    provider::{self, spec},
+    model::{Account, Credential, Endpoint, Provider, SecretString, Service},
+    provider::{self, OAuthEndpoints},
 };
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Provider-specific input for a sign-in.
+#[derive(Clone, Debug, Default)]
+pub struct AuthOptions {
+    /// The server to sign in to, for self-hosted providers such as Nextcloud.
+    pub server_url: Option<String>,
+}
+
+impl AuthOptions {
+    pub fn server(url: impl Into<String>) -> Self {
+        Self {
+            server_url: Some(url.into()),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AuthRequest {
@@ -47,6 +62,8 @@ pub(crate) struct PendingAuth {
     provider: Provider,
     service: Service,
     redirect_uri: String,
+    endpoints: OAuthEndpoints,
+    endpoint: Endpoint,
     client_id: String,
     client_secret: Option<SecretString>,
     verifier: PkceCodeVerifier,
@@ -82,11 +99,14 @@ impl AuthManager {
     }
 
     /// Starts a sign-in for one provider and service.
-    pub async fn begin(&mut self, provider: Provider, service: Service) -> Result<AuthRequest> {
+    pub async fn begin(
+        &mut self,
+        provider: Provider,
+        service: Service,
+        options: AuthOptions,
+    ) -> Result<AuthRequest> {
         provider::ensure_supported(provider, service)?;
-        let oauth = spec(provider)
-            .and_then(|spec| spec.oauth)
-            .ok_or(Error::UnsupportedProvider(provider, service))?;
+        let (oauth, endpoint) = provider::resolve_endpoints(provider, service, &options).await?;
         let resource = provider::primary_resource(provider, service);
         let (client_config, redirect_template) = self.config.client(provider, service, resource)?;
 
@@ -110,10 +130,10 @@ impl AuthManager {
                 .client_secret
                 .as_ref()
                 .map(|secret| ClientSecret::new(secret.expose().to_owned())),
-            AuthUrl::new(oauth.auth_url.to_owned())
+            AuthUrl::new(oauth.auth_url.clone())
                 .map_err(|error| Error::InvalidClientConfig(error.to_string()))?,
             Some(
-                TokenUrl::new(oauth.token_url.to_owned())
+                TokenUrl::new(oauth.token_url.clone())
                     .map_err(|error| Error::InvalidClientConfig(error.to_string()))?,
             ),
         )
@@ -129,8 +149,8 @@ impl AuthManager {
         for scope in provider::authorization_scopes(provider, service) {
             authorization = authorization.add_scope(Scope::new(scope));
         }
-        for (key, value) in oauth.extra_params {
-            authorization = authorization.add_extra_param((*key).to_owned(), (*value).to_owned());
+        for (key, value) in &oauth.extra_params {
+            authorization = authorization.add_extra_param(key.clone(), value.clone());
         }
         let (url, csrf) = authorization.url();
         let state = csrf.secret().clone();
@@ -148,6 +168,8 @@ impl AuthManager {
                 provider,
                 service,
                 redirect_uri,
+                endpoints: oauth,
+                endpoint,
                 client_id: client_config.client_id,
                 client_secret: client_config.client_secret,
                 verifier,
@@ -196,19 +218,17 @@ impl AuthManager {
             return Err(Error::InvalidState);
         }
 
-        let oauth = spec(pending.provider).and_then(|spec| spec.oauth).ok_or(
-            Error::UnsupportedProvider(pending.provider, pending.service),
-        )?;
+        let oauth = &pending.endpoints;
         let client = BasicClient::new(
             ClientId::new(pending.client_id.clone()),
             pending
                 .client_secret
                 .as_ref()
                 .map(|secret| ClientSecret::new(secret.expose().to_owned())),
-            AuthUrl::new(oauth.auth_url.to_owned())
+            AuthUrl::new(oauth.auth_url.clone())
                 .map_err(|error| Error::InvalidClientConfig(error.to_string()))?,
             Some(
-                TokenUrl::new(oauth.token_url.to_owned())
+                TokenUrl::new(oauth.token_url.clone())
                     .map_err(|error| Error::InvalidClientConfig(error.to_string()))?,
             ),
         )
@@ -235,7 +255,7 @@ impl AuthManager {
             .expires_in()
             .map(|duration| Utc::now() + ChronoDuration::seconds(duration.as_secs() as i64));
 
-        let identity = user_info(oauth.userinfo_url, &oauth, &access_token).await?;
+        let identity = user_info(&oauth.userinfo_url, oauth, &access_token).await?;
         let id = Uuid::new_v4();
         let account = Account {
             id,
@@ -247,7 +267,7 @@ impl AuthManager {
             enabled: true,
             created_at: Utc::now(),
             generation: 1,
-            endpoint: provider_endpoint(pending.provider, pending.service),
+            endpoint: pending.endpoint.clone(),
         };
 
         let resources = provider::resources_for(pending.provider, pending.service);
@@ -297,7 +317,7 @@ struct Identity {
     email: Option<String>,
 }
 
-async fn user_info(url: &str, oauth: &provider::OAuthSpec, token: &str) -> Result<Identity> {
+async fn user_info(url: &str, oauth: &OAuthEndpoints, token: &str) -> Result<Identity> {
     let response = reqwest::Client::new()
         .get(url)
         .bearer_auth(token)
@@ -317,13 +337,14 @@ async fn user_info(url: &str, oauth: &provider::OAuthSpec, token: &str) -> Resul
             .map(str::to_owned)
             .filter(|value| !value.is_empty())
     };
-    let email = field(oauth.email_field);
+    let email = field(&oauth.email_field);
     let username = oauth
         .username_field
+        .as_deref()
         .and_then(field)
         .or_else(|| email.clone())
         .unwrap_or_else(|| "Unknown".into());
-    let display_name = field(oauth.display_name_field)
+    let display_name = field(&oauth.display_name_field)
         .or_else(|| email.clone())
         .unwrap_or_else(|| username.clone());
 
@@ -332,17 +353,6 @@ async fn user_info(url: &str, oauth: &provider::OAuthSpec, token: &str) -> Resul
         username,
         email,
     })
-}
-
-fn provider_endpoint(provider: Provider, service: Service) -> Endpoint {
-    match provider::endpoint_base(provider, service) {
-        Some(url) if matches!(service, Service::Calendar | Service::Contacts) => {
-            Endpoint::CalDav(CalDavSettings {
-                url: url.to_owned(),
-            })
-        }
-        _ => Endpoint::None,
-    }
 }
 
 async fn receive_callback(listener: TcpListener) -> Callback {
