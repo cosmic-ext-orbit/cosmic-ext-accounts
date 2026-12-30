@@ -187,7 +187,7 @@ impl Accounts {
         let resource = if account.provider == Provider::Microsoft {
             Resource::Exchange
         } else {
-            Resource::Primary
+            provider::primary_resource(account.provider, Service::Mail)
         };
         let credential = self.credential(id, resource).await?;
         if credential.token_type == "password" {
