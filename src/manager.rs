@@ -11,22 +11,16 @@ use tokio::sync::{Mutex, broadcast};
 #[cfg(any(feature = "calendar", feature = "mail", feature = "contacts"))]
 use uuid::Uuid;
 
-#[cfg(all(feature = "calendar", not(feature = "contacts")))]
-use crate::model::CalDavSettings;
 #[cfg(any(feature = "calendar", feature = "mail", feature = "contacts"))]
 use crate::model::Endpoint;
-#[cfg(feature = "mail")]
-use crate::model::ImapSmtpSettings;
-#[cfg(feature = "contacts")]
-use crate::model::{CalDavSettings, LdapSettings};
 use crate::{
     config::Config,
     error::{Error, Result},
     model::{
         Account, AccountId, Credential, Provider, Resource, SecretString, Service, StoredData,
     },
-    oauth::{AuthManager, AuthRequest},
-    provider::{self, spec},
+    oauth::{AuthManager, AuthOptions, AuthRequest},
+    provider,
     store::SecretStore,
 };
 
@@ -91,8 +85,17 @@ impl Accounts {
         provider::providers_for(service)
     }
 
-    pub async fn begin_auth(&self, provider: Provider, service: Service) -> Result<AuthRequest> {
-        self.auth.lock().await.begin(provider, service).await
+    pub async fn begin_auth(
+        &self,
+        provider: Provider,
+        service: Service,
+        options: AuthOptions,
+    ) -> Result<AuthRequest> {
+        self.auth
+            .lock()
+            .await
+            .begin(provider, service, options)
+            .await
     }
 
     pub async fn cancel_auth(&self, state: &str) {
@@ -144,6 +147,7 @@ impl Accounts {
                     account.provider == completed.account.provider
                         && account.service == completed.account.service
                         && account.username == completed.account.username
+                        && provider::same_server(&account.endpoint, &completed.account.endpoint)
                 }) {
                     return Err(Error::AccountAlreadyExists(
                         completed.account.provider,
@@ -188,7 +192,13 @@ impl Accounts {
             .get(id)
             .await
             .ok_or_else(|| Error::AccountNotFound(id.to_string()))?;
-        let request = self.begin_auth(account.provider, account.service).await?;
+        let request = self
+            .begin_auth(
+                account.provider,
+                account.service,
+                provider::reconnect_options(&account),
+            )
+            .await?;
         self.reconnects
             .lock()
             .await
@@ -361,18 +371,16 @@ impl Accounts {
         let (client_config, _) = self
             .config
             .client(account.provider, account.service, resource)?;
-        let oauth = spec(account.provider).and_then(|spec| spec.oauth).ok_or(
-            Error::UnsupportedProvider(account.provider, account.service),
-        )?;
+        let oauth = provider::account_oauth_endpoints(&account)?;
         let client = BasicClient::new(
             ClientId::new(client_config.client_id),
             client_config
                 .client_secret
                 .map(|secret| ClientSecret::new(secret.expose().to_owned())),
-            AuthUrl::new(oauth.auth_url.to_owned())
+            AuthUrl::new(oauth.auth_url.clone())
                 .map_err(|error| Error::InvalidClientConfig(error.to_string()))?,
             Some(
-                TokenUrl::new(oauth.token_url.to_owned())
+                TokenUrl::new(oauth.token_url.clone())
                     .map_err(|error| Error::InvalidClientConfig(error.to_string()))?,
             ),
         );
@@ -465,7 +473,7 @@ impl Accounts {
     }
 
     #[cfg(any(feature = "calendar", feature = "mail", feature = "contacts"))]
-    async fn insert_password_account(
+    pub(crate) async fn insert_password_account(
         &self,
         provider: Provider,
         service: Service,
@@ -508,113 +516,4 @@ impl Accounts {
         self.emit(service);
         Ok(account)
     }
-}
-
-#[cfg(feature = "calendar")]
-impl Accounts {
-    pub async fn add_caldav_account(
-        &self,
-        settings: CalDavSettings,
-        username: String,
-        password: SecretString,
-    ) -> Result<Account> {
-        validate_secure_url(&settings.url, &["https"])?;
-        self.insert_password_account(
-            Provider::CustomCalDav,
-            Service::Calendar,
-            username,
-            None,
-            Endpoint::CalDav(settings),
-            password,
-        )
-        .await
-    }
-}
-
-#[cfg(feature = "mail")]
-impl Accounts {
-    pub async fn add_imap_smtp_account(
-        &self,
-        settings: ImapSmtpSettings,
-        username: String,
-        password: SecretString,
-    ) -> Result<Account> {
-        if settings.imap_host.trim().is_empty()
-            || settings.smtp_host.trim().is_empty()
-            || settings.imap_port == 0
-            || settings.smtp_port == 0
-        {
-            return Err(Error::InvalidEndpoint(
-                "IMAP and SMTP hosts and ports are required".into(),
-            ));
-        }
-        self.insert_password_account(
-            Provider::CustomImapSmtp,
-            Service::Mail,
-            username,
-            None,
-            Endpoint::ImapSmtp(settings),
-            password,
-        )
-        .await
-    }
-}
-
-#[cfg(feature = "contacts")]
-impl Accounts {
-    pub async fn add_carddav_account(
-        &self,
-        settings: CalDavSettings,
-        username: String,
-        password: SecretString,
-    ) -> Result<Account> {
-        validate_secure_url(&settings.url, &["https"])?;
-        self.insert_password_account(
-            Provider::CustomCardDav,
-            Service::Contacts,
-            username,
-            None,
-            Endpoint::CardDav(settings),
-            password,
-        )
-        .await
-    }
-
-    pub async fn add_ldap_account(
-        &self,
-        settings: LdapSettings,
-        username: String,
-        password: SecretString,
-    ) -> Result<Account> {
-        validate_secure_url(&settings.url, &["ldaps"])?;
-        if settings.base_dn.trim().is_empty() {
-            return Err(Error::InvalidEndpoint("LDAP base DN is required".into()));
-        }
-        self.insert_password_account(
-            Provider::CustomLdap,
-            Service::Contacts,
-            username,
-            None,
-            Endpoint::Ldap(settings),
-            password,
-        )
-        .await
-    }
-}
-
-#[cfg(any(feature = "calendar", feature = "contacts"))]
-fn validate_secure_url(value: &str, schemes: &[&str]) -> Result<()> {
-    let url = url::Url::parse(value)
-        .map_err(|_| Error::InvalidEndpoint("endpoint is not a valid URL".into()))?;
-    if !schemes.contains(&url.scheme())
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(Error::InvalidEndpoint(format!(
-            "endpoint must use one of {}",
-            schemes.join(", ")
-        )));
-    }
-    Ok(())
 }

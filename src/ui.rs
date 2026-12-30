@@ -17,24 +17,12 @@ use cosmic::{
 use crate::{
     Accounts, Error, Result,
     model::{AccountId, Provider, Service},
-    oauth::AuthRequest,
+    oauth::{AuthOptions, AuthRequest},
     provider,
 };
 
-const GOOGLE_ICON: &[u8] = include_bytes!("../assets/google.png");
-const MICROSOFT_ICON: &[u8] = include_bytes!("../assets/microsoft.png");
-const MAIL_ICON: &[u8] = include_bytes!("../assets/mail.svg");
-const CALENDAR_ICON: &[u8] = include_bytes!("../assets/calendar.svg");
-
 pub fn provider_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Google => "Google",
-        Provider::Microsoft => "Microsoft",
-        Provider::CustomCalDav => "CalDAV",
-        Provider::CustomImapSmtp => "IMAP/SMTP",
-        Provider::CustomCardDav => "CardDAV",
-        Provider::CustomLdap => "LDAP",
-    }
+    provider::label(provider)
 }
 
 /// Localized text for [`store_reset_notice`].
@@ -87,8 +75,9 @@ pub async fn begin_sign_in(
     accounts: &Accounts,
     provider: Provider,
     service: Service,
+    options: AuthOptions,
 ) -> Result<AuthRequest> {
-    accounts.begin_auth(provider, service).await
+    accounts.begin_auth(provider, service, options).await
 }
 
 /// Opens the authorization URL for a pending sign-in.
@@ -484,15 +473,7 @@ fn provider_icon<'a, M>(provider: Provider, size: u16) -> Element<'a, M>
 where
     M: Clone + 'static,
 {
-    let handle = match provider {
-        Provider::Google => widget::icon::from_raster_bytes(GOOGLE_ICON),
-        Provider::Microsoft => widget::icon::from_raster_bytes(MICROSOFT_ICON),
-        Provider::CustomCalDav => widget::icon::from_svg_bytes(CALENDAR_ICON),
-        Provider::CustomImapSmtp => widget::icon::from_svg_bytes(MAIL_ICON),
-        Provider::CustomCardDav | Provider::CustomLdap => {
-            widget::icon::from_name("x-office-address-book-symbolic").into()
-        }
-    };
+    let handle = provider::icon(provider);
     widget::icon(handle)
         .size(size)
         .width(Length::Fixed(f32::from(size)))
@@ -529,6 +510,10 @@ pub enum FormField {
     BaseDn,
 }
 
+/// The column a provider appends its form fields to.
+pub(crate) type FormColumn<'a, M> =
+    cosmic::iced::widget::Column<'a, M, cosmic::Theme, cosmic::Renderer>;
+
 /// A host-bound custom account form.
 pub struct Form<'a, M> {
     pub state: FormState<'a>,
@@ -553,7 +538,7 @@ pub struct FormState<'a> {
     pub starttls: bool,
 }
 
-fn input_row<'a, M>(
+pub(crate) fn input_row<'a, M>(
     label: Cow<'a, str>,
     placeholder: &'static str,
     value: &'a str,
@@ -574,7 +559,7 @@ where
         .into()
 }
 
-fn secure_row<'a, M>(
+pub(crate) fn secure_row<'a, M>(
     label: Cow<'a, str>,
     value: &'a str,
     on_change: &'a dyn Fn(FormField, String) -> M,
@@ -611,119 +596,7 @@ where
         .width(Length::Fill)
         .push(widget::text::title3(provider_label(state.provider)));
 
-    match state.provider {
-        Provider::CustomCalDav | Provider::CustomCardDav => {
-            column = column
-                .push(input_row(
-                    labels.url.clone(),
-                    "https://example.com/dav",
-                    state.url,
-                    FormField::Url,
-                    on_change,
-                ))
-                .push(input_row(
-                    labels.username.clone(),
-                    "Username",
-                    state.username,
-                    FormField::Username,
-                    on_change,
-                ))
-                .push(secure_row(
-                    labels.password.clone(),
-                    state.password,
-                    on_change,
-                ));
-        }
-        Provider::CustomImapSmtp => {
-            column = column
-                .push(input_row(
-                    labels.email.clone(),
-                    "user@example.com",
-                    state.email,
-                    FormField::Email,
-                    on_change,
-                ))
-                .push(input_row(
-                    labels.username.clone(),
-                    "user@example.com",
-                    state.username,
-                    FormField::Username,
-                    on_change,
-                ))
-                .push(secure_row(
-                    labels.password.clone(),
-                    state.password,
-                    on_change,
-                ))
-                .push(input_row(
-                    labels.imap_host.clone(),
-                    "imap.example.com",
-                    state.imap_host,
-                    FormField::ImapHost,
-                    on_change,
-                ))
-                .push(input_row(
-                    labels.imap_port.clone(),
-                    "993",
-                    state.imap_port,
-                    FormField::ImapPort,
-                    on_change,
-                ))
-                .push(input_row(
-                    labels.smtp_host.clone(),
-                    "smtp.example.com",
-                    state.smtp_host,
-                    FormField::SmtpHost,
-                    on_change,
-                ))
-                .push(input_row(
-                    labels.smtp_port.clone(),
-                    "587",
-                    state.smtp_port,
-                    FormField::SmtpPort,
-                    on_change,
-                ))
-                .push_maybe(on_starttls.map(|on_toggle| {
-                    widget::row::with_capacity(2)
-                        .spacing(spacing.space_s)
-                        .align_y(Alignment::Center)
-                        .push(text::body(labels.starttls.clone()).width(Length::Fill))
-                        .push(widget::toggler(state.starttls).on_toggle(on_toggle))
-                }));
-        }
-        Provider::CustomLdap => {
-            column = column
-                .push(input_row(
-                    labels.url.clone(),
-                    "ldaps://example.com",
-                    state.url,
-                    FormField::Url,
-                    on_change,
-                ))
-                .push(input_row(
-                    "Base DN".into(),
-                    "dc=example,dc=com",
-                    state.base_dn,
-                    FormField::BaseDn,
-                    on_change,
-                ))
-                .push(input_row(
-                    labels.username.clone(),
-                    "Username",
-                    state.username,
-                    FormField::Username,
-                    on_change,
-                ))
-                .push(secure_row(
-                    labels.password.clone(),
-                    state.password,
-                    on_change,
-                ));
-        }
-        Provider::Google | Provider::Microsoft => {
-            column = column.push(text::body((labels.finish_body)(state.provider)));
-        }
-    }
+    column = provider::form(column, &state, labels, on_change, on_starttls);
 
     column
         .push(

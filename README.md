@@ -60,7 +60,7 @@ To sign in, keep the pending request before opening the browser so the UI can
 show the wait state even if the browser launch fails:
 
 ```rust
-let request = accounts::ui::begin_sign_in(&accounts, Provider::Google, Service::Calendar).await?;
+let request = accounts::ui::begin_sign_in(&accounts, Provider::Google, Service::Calendar, AuthOptions::default()).await?;
 accounts::ui::open_sign_in_url(&request)?;
 let account = accounts.complete_auth(request).await?;
 ```
@@ -87,6 +87,29 @@ Exchange Online IMAP/SMTP registration. Each prefix supports optional
 `http://127.0.0.1`; the library replaces the port with an ephemeral listener
 port for every sign-in. Registrations can also be injected directly with
 `Config::with_client` and `Config::with_resource_client`.
+
+## Nextcloud
+
+Nextcloud is offered for Calendar, Contacts, and Tasks using its OpenID Connect
+provider app. Because each instance has its own endpoints, sign-in takes the
+server URL:
+
+```rust
+let request = accounts::ui::begin_sign_in(
+    &accounts,
+    Provider::Nextcloud,
+    Service::Calendar,
+    AuthOptions::server("https://cloud.example.com"),
+)
+.await?;
+accounts::ui::open_sign_in_url(&request)?;
+let account = accounts.complete_auth(request).await?;
+```
+
+The library discovers the authorization, token, and userinfo endpoints from the
+server, then returns the `/remote.php/dav/` URL with a bearer token from the
+service credential accessors. Supply the client registration with
+`ACCOUNTS_NEXTCLOUD_<SERVICE>_CLIENT_ID`.
 
 ## Reusable UI
 

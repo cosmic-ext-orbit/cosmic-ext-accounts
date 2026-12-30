@@ -14,8 +14,10 @@ use crate::error::{Error, Result};
     feature = "tasks"
 ))]
 use crate::manager::Accounts;
+#[cfg(feature = "calendar")]
+use crate::model::Provider;
 #[cfg(any(feature = "calendar", feature = "mail"))]
-use crate::model::{Provider, Resource};
+use crate::model::Resource;
 #[cfg(any(
     feature = "calendar",
     feature = "mail",
@@ -23,7 +25,12 @@ use crate::model::{Provider, Resource};
     feature = "tasks"
 ))]
 use crate::model::{SecretString, Service};
-#[cfg(any(feature = "calendar", feature = "contacts", feature = "tasks"))]
+#[cfg(any(
+    feature = "calendar",
+    feature = "mail",
+    feature = "contacts",
+    feature = "tasks"
+))]
 use crate::provider;
 
 #[cfg(any(feature = "calendar", feature = "mail", feature = "contacts"))]
@@ -81,12 +88,7 @@ impl Accounts {
                 provider::primary_resource(account.provider, Service::Calendar),
             )
             .await?;
-        let uri = match &account.endpoint {
-            crate::model::Endpoint::CalDav(settings) => settings.url.clone(),
-            _ => provider::endpoint_base(account.provider, Service::Calendar)
-                .unwrap_or_default()
-                .to_owned(),
-        };
+        let uri = provider::endpoint_url(&account, Service::Calendar).unwrap_or_default();
         Ok(CalendarCredentials::OAuth {
             uri,
             token: SecretString::new(credential.access_token.clone()),
@@ -127,31 +129,6 @@ pub enum MailCredentials {
 }
 
 #[cfg(feature = "mail")]
-fn provider_mail_settings(provider: Provider) -> Option<MailConnectionSettings> {
-    match provider {
-        Provider::Google => Some(MailConnectionSettings {
-            transport: MailTransport::ImapSmtp,
-            imap_host: "imap.gmail.com".into(),
-            imap_port: 993,
-            imap_tls: true,
-            smtp_host: "smtp.gmail.com".into(),
-            smtp_port: 587,
-            smtp_starttls: true,
-        }),
-        Provider::Microsoft => Some(MailConnectionSettings {
-            transport: MailTransport::ImapSmtp,
-            imap_host: "outlook.office365.com".into(),
-            imap_port: 993,
-            imap_tls: true,
-            smtp_host: "smtp.office365.com".into(),
-            smtp_port: 587,
-            smtp_starttls: true,
-        }),
-        _ => None,
-    }
-}
-
-#[cfg(feature = "mail")]
 impl Accounts {
     /// Graph bearer token for Microsoft's Graph transport.
     pub async fn mail_graph_token(&self, id: crate::model::AccountId) -> Result<SecretString> {
@@ -180,15 +157,11 @@ impl Accounts {
                 smtp_port: settings.smtp_port,
                 smtp_starttls: settings.smtp_starttls,
             },
-            _ => provider_mail_settings(account.provider)
+            _ => provider::mail_settings(account.provider)
                 .ok_or(Error::UnsupportedProvider(account.provider, Service::Mail))?,
         };
 
-        let resource = if account.provider == Provider::Microsoft {
-            Resource::Exchange
-        } else {
-            provider::primary_resource(account.provider, Service::Mail)
-        };
+        let resource = provider::mail_access_resource(account.provider);
         let credential = self.credential(id, resource).await?;
         if credential.token_type == "password" {
             return Ok(MailCredentials::Password {
@@ -261,10 +234,9 @@ impl Accounts {
                 password: password_from(credential.secret.clone())?,
             });
         }
+        let endpoint = provider::endpoint_url(&account, Service::Contacts).unwrap_or_default();
         Ok(ContactsCredentials::OAuth {
-            endpoint: provider::endpoint_base(account.provider, Service::Contacts)
-                .unwrap_or_default()
-                .to_owned(),
+            endpoint,
             token: SecretString::new(credential.access_token.clone()),
         })
     }
@@ -294,7 +266,7 @@ impl Accounts {
             )
             .await?;
         Ok(TasksCredentials {
-            endpoint: provider::endpoint_base(account.provider, Service::Tasks).map(str::to_owned),
+            endpoint: provider::endpoint_url(&account, Service::Tasks),
             token: SecretString::new(credential.access_token.clone()),
             expires_at: credential.expires_at,
         })
